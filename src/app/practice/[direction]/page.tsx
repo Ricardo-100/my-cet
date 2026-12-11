@@ -23,10 +23,23 @@ export async function generateMetadata({
 
 export default async function PracticePage({
   params,
+  searchParams,
 }: {
   params: Promise<{ direction: string }>;
+  searchParams: Promise<{ difficulty?: string; sentence?: string; session?: string }>;
 }) {
-  // Next.js 16 起 params 只能异步读取（同步访问已彻底移除）
-  const { direction } = await params;
-  return <PracticeClient initialDirection={direction === 'zh-en' ? 'zh-en' : 'en-zh'} />;
+  // Next.js 16 起 params / searchParams 只能异步读取。
+  const [{ direction }, query] = await Promise.all([params, searchParams]);
+  const initialDirection = direction === 'zh-en' ? 'zh-en' : 'en-zh';
+  const initialDifficulty = query.difficulty === 'cet4' || query.difficulty === 'cet6' || query.difficulty === 'mixed'
+    ? query.difficulty
+    : undefined;
+  return (
+    <PracticeClient
+      initialDirection={initialDirection}
+      initialDifficulty={initialDifficulty}
+      initialSentenceId={query.sentence}
+      initialSessionId={query.session}
+    />
+  );
 }

@@ -1,11 +1,9 @@
 /**
  * 可在设置里切换的模型白名单。
  *
- * 为什么用白名单、不让客户端随便传模型名：
- * 1) 拼错名字不会静默打到奇怪模型上，而是明确回落到默认值；
- * 2) 不同模型的思考行为差别极大——step-5-preview 是推理模型，会把 max_tokens
- *    预算全烧在思考上，导致 content 为空、批改慢一倍；step-3.7-flash 快得多。
- *    把这点写进 hint，选哪个就有依据了。
+ * 只保留实测更快的模型：同样一批四六级句子在缩短输出后，
+ * step-5-preview 稳定在 3 秒内，step-3.7-flash 仍需数秒到十几秒。
+ * 旧版本保存在浏览器里的 step-3.7-flash 会自动回落到兜底模型。
  */
 
 export interface ModelOption {
@@ -16,19 +14,14 @@ export interface ModelOption {
 
 export const AVAILABLE_MODELS: readonly ModelOption[] = [
   {
-    id: 'step-3.7-flash',
-    label: 'step-3.7-flash',
-    hint: '快，日常练习首选',
-  },
-  {
     id: 'step-5-preview',
     label: 'step-5-preview',
-    hint: '更强，但思考耗时长，批改会明显变慢',
+    hint: '极速批改，实测通常 2–3 秒内返回',
   },
 ];
 
 /** 没有任何选择时的兜底值 */
-export const FALLBACK_MODEL = 'step-3.7-flash';
+export const FALLBACK_MODEL = 'step-5-preview';
 
 export function isAvailableModel(value: unknown): value is string {
   return (

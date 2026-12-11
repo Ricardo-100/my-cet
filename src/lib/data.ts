@@ -1,6 +1,16 @@
-import { Sentence, Direction } from './types';
-import { bankSentences } from './bank';
-import { getCustomSentences } from './storage';
+import 'server-only';
+
+import type {
+  BankMeta,
+  BankPageResult,
+  BankQuery,
+  BankSourceFilter,
+  Difficulty,
+  Direction,
+  PracticeSessionResult,
+  Sentence,
+} from './types';
+import { bankExamOptions, bankSentences } from './bank';
 
 // === CET-4 英译汉句子 ===
 const cet4EnZh: Sentence[] = [
@@ -513,8 +523,7 @@ const cet6ZhEn: Sentence[] = [
   },
 ];
 
-// === 汇总 ===
-// 手工例句 + 真题题库（data/bank/translations.json，脚本生成）
+// === 汇总与服务端查询 ===
 export const allSentences: Sentence[] = [
   ...bankSentences,
   ...cet4EnZh,
@@ -523,64 +532,142 @@ export const allSentences: Sentence[] = [
   ...cet6ZhEn,
 ];
 
-export function getSentences(
-  direction: Direction,
-  difficulty: string
-): Sentence[] {
-  let pool = allSentences;
+export const bankCount = bankSentences.length;
+export const handmadeCount = allSentences.length - bankCount;
 
-  // Include custom sentences
-  const custom = getCustomSentences();
-  if (custom.length > 0) {
-    pool = [...pool, ...custom];
-  }
+const sentenceById = new Map(allSentences.map((sentence) => [sentence.id, sentence]));
+const pools = new Map<string, Sentence[]>();
 
-  // 难度过滤
-  if (difficulty !== 'mixed') {
-    pool = pool.filter(s => s.difficulty === difficulty || s.difficulty === 'mixed');
-  }
-
-  // 方向过滤
-  pool = pool.filter(s => s.direction === direction);
-
-  return pool;
+function poolKey(direction: Direction, difficulty: Difficulty): string {
+  return `${direction}:${difficulty}`;
 }
 
-export function getRandomSentence(
-  direction: Direction,
-  difficulty: string,
-  excludeIds: string[] = []
-): Sentence {
-  const pool = getSentences(direction, difficulty).filter(
-    s => !excludeIds.includes(s.id)
-  );
+for (const sentence of allSentences) {
+  const key = poolKey(sentence.direction, sentence.difficulty);
+  const pool = pools.get(key) ?? [];
+  pool.push(sentence);
+  pools.set(key, pool);
+}
 
-  if (pool.length === 0) {
-    const all = getSentences(direction, difficulty);
-    if (all.length === 0) {
-      // Fallback: return a generic sentence
-      return {
-        id: 'fallback-1',
-        text: direction === 'en-zh'
-          ? 'Practice makes perfect.'
-          : '熟能生巧。',
-        direction,
-        difficulty: 'cet4',
-        enOriginal: 'Practice makes perfect.',
-        zhReference: '熟能生巧。',
-        vocab: [],
-      };
-    }
-    return all[Math.floor(Math.random() * all.length)];
+for (const direction of ['en-zh', 'zh-en'] as const) {
+  pools.set(
+    poolKey(direction, 'mixed'),
+    allSentences.filter((sentence) => sentence.direction === direction)
+  );
+}
+
+function matchesDifficulty(sentence: Sentence, difficulty: Difficulty): boolean {
+  return difficulty === 'mixed' || sentence.difficulty === difficulty || sentence.difficulty === 'mixed';
+}
+
+export function getSentences(
+  direction: Direction,
+  difficulty: Difficulty,
+  customSentences: Sentence[] = []
+): Sentence[] {
+  const builtIn = pools.get(poolKey(direction, difficulty)) ??
+    allSentences.filter((sentence) => sentence.direction === direction && matchesDifficulty(sentence, difficulty));
+  const custom = customSentences.filter(
+    (sentence) => sentence.direction === direction && matchesDifficulty(sentence, difficulty)
+  );
+  return custom.length > 0 ? [...builtIn, ...custom] : builtIn;
+}
+
+function shuffle<T>(items: T[]): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+export function getPracticeSession(
+  direction: Direction,
+  difficulty: Difficulty,
+  customSentences: Sentence[] = [],
+  count = 10,
+  excludeIds: string[] = [],
+  initialSentenceId?: string
+): PracticeSessionResult {
+  const pool = getSentences(direction, difficulty, customSentences);
+  const excluded = new Set(excludeIds);
+  let candidates = pool.filter((sentence) => !excluded.has(sentence.id));
+  if (candidates.length === 0) candidates = pool;
+
+  const initial = initialSentenceId
+    ? candidates.find((sentence) => sentence.id === initialSentenceId)
+    : undefined;
+  if (initialSentenceId && !initial) {
+    throw new Error('没有找到这道题，可能已被删除或不属于当前练习方向');
   }
 
-  return pool[Math.floor(Math.random() * pool.length)];
+  const remaining = shuffle(candidates.filter((sentence) => sentence.id !== initial?.id));
+  const sentences = initial ? [initial, ...remaining].slice(0, count) : remaining.slice(0, count);
+  return { sentences, totalAvailable: pool.length };
 }
 
 export function getSentenceById(id: string): Sentence | undefined {
-  return allSentences.find(s => s.id === id)
-    || getCustomSentences().find(s => s.id === id);
+  return sentenceById.get(id);
 }
 
-/** 真题题目数，用于设置页展示题库规模 */
-export const bankCount = bankSentences.length;
+export function getBankMeta(customCount = 0): BankMeta {
+  return {
+    total: allSentences.length + customCount,
+    bankCount,
+    handmadeCount,
+    examOptions: bankExamOptions,
+  };
+}
+
+function normalizedSearch(value: string): string {
+  return value.trim().toLocaleLowerCase();
+}
+
+function isCustomSentence(sentence: Sentence): boolean {
+  return sentence.id.startsWith('custom-');
+}
+
+function matchesSource(sentence: Sentence, source: BankSourceFilter): boolean {
+  if (source === 'all') return true;
+  if (source === 'custom') return isCustomSentence(sentence);
+  if (source === 'exam') return !isCustomSentence(sentence) && typeof sentence.exam === 'string';
+  return !isCustomSentence(sentence) && typeof sentence.exam !== 'string';
+}
+
+export function getBankPage(query: BankQuery): BankPageResult {
+  const all = [...allSentences, ...query.customSentences];
+  const search = normalizedSearch(query.query);
+  const filtered = all.filter((sentence) => {
+    if (query.direction !== 'all' && sentence.direction !== query.direction) return false;
+    if (query.difficulty !== 'all' && sentence.difficulty !== query.difficulty) return false;
+    if (!matchesSource(sentence, query.source)) return false;
+    if (query.exam !== 'all' && (isCustomSentence(sentence) || sentence.exam !== query.exam)) return false;
+    if (!search) return true;
+
+    return [
+      sentence.id,
+      sentence.text,
+      sentence.enOriginal,
+      sentence.zhReference,
+      sentence.exam,
+      ...(sentence.hints ?? []),
+      ...(sentence.vocab ?? []),
+    ]
+      .filter((value): value is string => typeof value === 'string')
+      .some((value) => value.toLocaleLowerCase().includes(search));
+  });
+
+  const pageSize = Math.max(1, Math.min(100, Math.floor(query.pageSize)));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const page = Math.max(1, Math.min(totalPages, Math.floor(query.page)));
+  const start = (page - 1) * pageSize;
+
+  return {
+    items: filtered.slice(start, start + pageSize),
+    total: filtered.length,
+    page,
+    totalPages,
+    meta: getBankMeta(query.customCount ?? query.customSentences.length),
+  };
+}

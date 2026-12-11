@@ -17,3 +17,9 @@ import { readClientData, readClientDataOnServer, subscribe, type ClientData } fr
 export function useClientData(): ClientData {
   return useSyncExternalStore(subscribe, readClientData, readClientDataOnServer);
 }
+
+const subscribeHydration = () => () => {};
+
+export function useHydrated(): boolean {
+  return useSyncExternalStore(subscribeHydration, () => true, () => false);
+}

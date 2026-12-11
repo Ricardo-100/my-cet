@@ -1,9 +1,12 @@
 'use client';
 
 import { useState } from 'react';
+import type { Difficulty, Direction } from '@/lib/types';
 
 interface Props {
-  onImport: (items: { source: string; reference: string }[], direction: 'en-zh' | 'zh-en', difficulty: string) => void;
+  onImport: (items: { source: string; reference: string }[], direction: Direction, difficulty: Difficulty) => boolean;
+  defaultDirection: Direction;
+  defaultDifficulty: Difficulty;
 }
 
 /** 每行一条，支持 "原文 | 参考译文" / "原文 => 参考译文" / 只有原文三种写法 */
@@ -27,18 +30,17 @@ function parseLines(text: string): { source: string; reference: string }[] {
     .filter(item => item.source.length > 0);
 }
 
-export default function ImportPanel({ onImport }: Props) {
+export default function ImportPanel({ onImport, defaultDirection, defaultDifficulty }: Props) {
   const [text, setText] = useState('');
-  const [direction, setDirection] = useState<'en-zh' | 'zh-en'>('en-zh');
-  const [difficulty, setDifficulty] = useState('cet4');
+  const [direction, setDirection] = useState<Direction>(defaultDirection);
+  const [difficulty, setDifficulty] = useState<Difficulty>(defaultDifficulty);
 
   const items = parseLines(text);
   const complete = items.filter(item => item.reference.length > 0).length;
 
   const handleImport = () => {
     if (items.length === 0) return;
-    onImport(items, direction, difficulty);
-    setText('');
+    if (onImport(items, direction, difficulty)) setText('');
   };
 
   return (
@@ -73,8 +75,9 @@ export default function ImportPanel({ onImport }: Props) {
           <label className="block text-xs text-gray-400 mb-1">难度</label>
           <div className="flex gap-2">
             {[
-              { value: 'cet4', label: '四级' },
-              { value: 'cet6', label: '六级' },
+              { value: 'cet4' as const, label: '四级' },
+              { value: 'cet6' as const, label: '六级' },
+              { value: 'mixed' as const, label: '混合' },
             ].map(opt => (
               <button
                 key={opt.value}

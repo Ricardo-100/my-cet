@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useEffect } from 'react';
+import { useId, useRef, useEffect } from 'react';
 
 interface Props {
   value: string;
@@ -22,6 +22,7 @@ export default function TranslationEditor({
   disabled,
 }: Props) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const hintId = useId();
 
   useEffect(() => {
     textareaRef.current?.focus();
@@ -39,16 +40,19 @@ export default function TranslationEditor({
 
   return (
     <div className="w-full">
-      <label className="block text-sm font-medium text-gray-300 mb-2">
+      <label htmlFor={hintId} className="block text-sm font-medium text-gray-300 mb-2">
         {label}
       </label>
       <textarea
         ref={textareaRef}
+        id={hintId}
         value={value}
         onChange={e => onChange(e.target.value)}
         onKeyDown={handleKeyDown}
         placeholder={placeholder || ''}
-        disabled={disabled}
+        disabled={disabled || isSubmitting}
+        maxLength={4000}
+        aria-describedby={`${hintId}-hint`}
         rows={6}
         className="w-full rounded-lg border border-gray-600 bg-gray-700/50 text-gray-100
           placeholder-gray-500 px-4 py-3 text-base leading-relaxed
@@ -60,8 +64,8 @@ export default function TranslationEditor({
         <span className="text-xs text-gray-500">
           {value.length > 0 ? `${value.length} 字` : ''}
         </span>
-        <span className="text-xs text-gray-500">
-          Ctrl+Enter 快速提交
+        <span id={`${hintId}-hint`} className="text-xs text-gray-500">
+          Ctrl / ⌘ + Enter 快速提交
         </span>
       </div>
     </div>

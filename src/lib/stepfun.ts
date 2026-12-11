@@ -11,6 +11,8 @@
  * 2) 不要加 `stop: ['```']`。它拦不掉 reasoning，只会把正常输出截断。
  */
 
+import 'server-only';
+
 import { AVAILABLE_MODELS, envDefaultModel, resolveModel, type ModelOption } from './models';
 
 export interface StepFunConfig {
@@ -45,8 +47,11 @@ export interface ChatOptions {
   /** 要求模型只输出 JSON（OpenAI 兼容的 response_format） */
   json?: boolean;
   maxTokens?: number;
+  reasoningEffort?: 'low' | 'medium' | 'high';
   /** 覆盖模型；不传则用 .env.local 的默认值 */
   model?: string;
+  /** 调用方取消信号；会与单次上游超时合并 */
+  signal?: AbortSignal;
 }
 
 type Message = { role: 'system' | 'user' | 'assistant'; content: string };
@@ -71,6 +76,18 @@ function trimSlash(value: string): string {
   return value.replace(/\/+$/, '');
 }
 
+function normalizeApiUrl(value: string): string {
+  const parsed = new URL(value);
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('STEPFUN_API_URL 不能包含凭据、查询参数或片段');
+  }
+  const local = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
+  if (parsed.protocol !== 'https:' && !(local && parsed.protocol === 'http:')) {
+    throw new Error('STEPFUN_API_URL 必须使用 HTTPS（本地调试除外）');
+  }
+  return trimSlash(`${parsed.origin}${parsed.pathname}`);
+}
+
 /**
  * 模型优先级：调用方显式指定 > .env.local 的 STEPFUN_MODEL > 兜底值。
  * 非白名单的名字一律忽略，不会出现在出网请求里。
@@ -81,7 +98,7 @@ export function getConfig(modelOverride?: string): StepFunConfig {
     throw new Error('STEPFUN_API_KEY 未配置：请在项目根目录的 .env.local 中设置');
   }
   return {
-    url: trimSlash(process.env.STEPFUN_API_URL || DEFAULT_URL),
+    url: normalizeApiUrl(process.env.STEPFUN_API_URL || DEFAULT_URL),
     key,
     model: resolveModel(modelOverride),
   };
@@ -95,7 +112,7 @@ export function publicConfig(): {
   availableModels: readonly ModelOption[];
 } {
   return {
-    url: trimSlash(process.env.STEPFUN_API_URL || DEFAULT_URL),
+    url: normalizeApiUrl(process.env.STEPFUN_API_URL || DEFAULT_URL),
     model: envDefaultModel(),
     keyConfigured: Boolean(process.env.STEPFUN_API_KEY),
     availableModels: AVAILABLE_MODELS,
@@ -106,12 +123,35 @@ type Attempt =
   | { ok: true; data: ChatCompletion }
   | { ok: false; status: number; body: string };
 
+async function readResponseText(response: Response): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > 1024 * 1024) {
+      await reader.cancel();
+      throw new Error('StepFun 响应过大');
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
 async function requestOnce(
   config: StepFunConfig,
   messages: Message[],
   maxTokens: number,
-  jsonFormat: boolean
+  jsonFormat: boolean,
+  reasoningEffort: ChatOptions['reasoningEffort'],
+  signal?: AbortSignal
 ): Promise<Attempt> {
+  const timeoutSignal = AbortSignal.timeout(45_000);
+  const requestSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
   const response = await fetch(`${config.url}/chat/completions`, {
     method: 'POST',
     headers: {
@@ -123,12 +163,15 @@ async function requestOnce(
       messages,
       temperature: 0.3,
       max_tokens: maxTokens,
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       ...(jsonFormat ? { response_format: { type: 'json_object' as const } } : {}),
     }),
     cache: 'no-store',
+    redirect: 'manual',
+    signal: requestSignal,
   });
 
-  const body = await response.text();
+  const body = await readResponseText(response);
   if (!response.ok) return { ok: false, status: response.status, body };
 
   try {
@@ -155,27 +198,46 @@ function readChoice(data: ChatCompletion) {
 
 export async function chat(options: ChatOptions): Promise<ChatResult> {
   const config = getConfig(options.model);
-  const { system, user, json = false, maxTokens = 2048 } = options;
+  const { system, user, json = false, maxTokens = 2048, reasoningEffort } = options;
 
   const baseMessages: Message[] = [
     { role: 'system', content: system },
     { role: 'user', content: user },
   ];
 
+  const deadlineSignal = AbortSignal.timeout(95_000);
+  const requestSignal = options.signal
+    ? AbortSignal.any([deadlineSignal, options.signal])
+    : deadlineSignal;
   let firstMs = 0;
+  let activeReasoningEffort = reasoningEffort;
   let t0 = Date.now();
-  let attempt = await requestOnce(config, baseMessages, maxTokens, json);
+  let attempt = await requestOnce(config, baseMessages, maxTokens, json, activeReasoningEffort, requestSignal);
   firstMs += Date.now() - t0;
 
-  // 部分网关不认 response_format，会回 400；去掉参数重试一次
-  if (!attempt.ok && json && attempt.status === 400) {
+  // 兼容网关可能拒绝可选参数；去掉 JSON 模式和推理强度后重试一次。
+  if (!attempt.ok) {
+    const optionalParamRejected = attempt.status === 400 &&
+      (json || reasoningEffort) &&
+      /response_format|reasoning_effort/i.test(attempt.body) &&
+      /unsupported|unknown|not\s+support|unrecognized|invalid|not\s+permitted|not\s+allowed|unexpected|extra/i.test(attempt.body);
+    if (!optionalParamRejected) {
+      const message = attempt.status >= 200 && attempt.status < 300
+        ? 'StepFun 返回了无法解析的响应'
+        : `StepFun API 错误 ${attempt.status}`;
+      throw new Error(message);
+    }
     t0 = Date.now();
-    attempt = await requestOnce(config, baseMessages, maxTokens, false);
+    activeReasoningEffort = undefined;
+    attempt = await requestOnce(config, baseMessages, maxTokens, false, activeReasoningEffort, requestSignal);
     firstMs += Date.now() - t0;
   }
 
   if (!attempt.ok) {
-    throw new Error(`StepFun API 错误 ${attempt.status}: ${attempt.body.slice(0, 300)}`);
+    const message = attempt.status >= 200 && attempt.status < 300
+      ? 'StepFun 返回了无法解析的响应'
+      : `StepFun API 错误 ${attempt.status}`;
+    throw new Error(message);
   }
 
   const first = readChoice(attempt.data);
@@ -200,7 +262,9 @@ export async function chat(options: ChatOptions): Promise<ChatResult> {
         },
       ],
       Math.max(512, Math.floor(maxTokens / 2)),
-      false
+      false,
+      activeReasoningEffort,
+      requestSignal
     );
     continuationMs = Date.now() - c0;
 

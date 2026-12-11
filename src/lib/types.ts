@@ -22,7 +22,10 @@ export interface Sentence {
   level?: 'cet4' | 'cet6';
 }
 
+export type EvaluationSource = 'exact' | 'local' | 'ai';
+
 export interface TranslationRecord {
+  id?: string;
   sentenceId: string;
   direction: Direction;
   /** The sentence text */
@@ -36,12 +39,22 @@ export interface TranslationRecord {
   /** Breakdown */
   accuracy: number;
   fluency: number;
-  /** LLM feedback text */
+  /** Feedback from the selected evaluation source. */
   feedback: string;
+  source?: EvaluationSource;
+  aiPending?: boolean;
   /** Timestamp */
   timestamp: number;
+  /** Position in scoreHistory, used when a provisional score is refined. */
+  historyIndex?: number;
   /** Whether this was a wrong answer */
   isWrong: boolean;
+  /** Snapshot metadata so wrong-answer review does not need the full bank. */
+  difficulty?: Difficulty;
+  vocab?: string[];
+  hints?: string[];
+  exam?: string;
+  paper?: number;
 }
 
 export interface UserProgress {
@@ -49,6 +62,8 @@ export interface UserProgress {
   totalPractices: number;
   /** Average score */
   averageScore: number;
+  /** Sum of all scores, kept to avoid rounded-average drift. */
+  totalScore?: number;
   /** Best streak */
   bestStreak: number;
   /** Current streak of score >= 70 */
@@ -73,6 +88,8 @@ export type EvaluateResult = {
   feedback: string;
   reference: string;
   vocab?: string[];
+  source?: EvaluationSource;
+  aiPending?: boolean;
 };
 
 export type AppState = {
@@ -86,3 +103,60 @@ export type AppState = {
     model: string;
   };
 };
+
+export type BankSourceFilter = 'all' | 'handmade' | 'exam' | 'custom';
+
+export interface BankQuery {
+  direction: Direction | 'all';
+  difficulty: Difficulty | 'all';
+  source: BankSourceFilter;
+  exam: string;
+  query: string;
+  page: number;
+  pageSize: number;
+  customSentences: Sentence[];
+  customCount?: number;
+}
+
+export interface BankExamOption {
+  value: string;
+  label: string;
+}
+
+export interface BankMeta {
+  total: number;
+  bankCount: number;
+  handmadeCount: number;
+  examOptions: BankExamOption[];
+}
+
+export interface BankPageResult {
+  items: Sentence[];
+  total: number;
+  page: number;
+  totalPages: number;
+  meta: BankMeta;
+}
+
+export interface PracticeSessionResult {
+  sentences: Sentence[];
+  totalAvailable: number;
+}
+
+export interface PracticeSession {
+  id: string;
+  direction: Direction;
+  difficulty: Difficulty;
+  sentences: Sentence[];
+  currentIndex: number;
+  results: Array<{
+    sentenceId: string;
+    recordId?: string;
+    model?: string;
+    result: EvaluateResult;
+    userTranslation: string;
+    saved?: boolean;
+  }>;
+  draft: string;
+  completed: boolean;
+}

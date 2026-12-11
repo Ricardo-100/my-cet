@@ -38,6 +38,12 @@ export default function WrongList({ records, onDelete, onClearAll, onReview }: P
     return 'text-red-400';
   };
 
+  const visibleReference = (record: WrongRecord) => (
+    record.direction === 'zh-en' && record.referenceTranslation?.trim() === record.sourceText.trim()
+      ? ''
+      : record.referenceTranslation
+  );
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
@@ -65,6 +71,15 @@ export default function WrongList({ records, onDelete, onClearAll, onReview }: P
                   <span className={`text-lg font-bold ${getScoreColor(record.score)}`}>
                     {record.score}分
                   </span>
+                  {record.source && (
+                    <span className="rounded-full bg-gray-600/30 px-2 py-0.5 text-xs text-gray-300">
+                      {record.source === 'local'
+                        ? `本地初评${record.aiPending ? '（AI 待更新）' : ''}`
+                        : record.source === 'exact'
+                          ? '参考译文匹配'
+                          : 'AI 批改'}
+                    </span>
+                  )}
                   <span className="text-xs text-gray-500">
                     {formatTime(record.timestamp)}
                   </span>
@@ -76,14 +91,14 @@ export default function WrongList({ records, onDelete, onClearAll, onReview }: P
               <div className="flex gap-2">
                 <button
                   onClick={() => onReview(record.sentenceId)}
-                  className="px-3 py-1 text-xs bg-blue-600/20 text-blue-400
+                  className="min-h-8 px-3 py-1 text-xs bg-blue-600/20 text-blue-400
                     rounded hover:bg-blue-600/30 transition-colors"
                 >
                   重做
                 </button>
                 <button
                   onClick={() => onDelete(record.sentenceId)}
-                  className="px-3 py-1 text-xs bg-red-600/20 text-red-400
+                  className="min-h-8 px-3 py-1 text-xs bg-red-600/20 text-red-400
                     rounded hover:bg-red-600/30 transition-colors"
                 >
                   移除
@@ -92,21 +107,21 @@ export default function WrongList({ records, onDelete, onClearAll, onReview }: P
             </div>
 
             {/* Source text */}
-            <div className="text-sm">
+            <div className="text-sm break-words">
               <span className="text-gray-500">题目：</span>
               <span className="text-gray-300">{record.sourceText}</span>
             </div>
 
             {/* User's answer */}
-            <div className="text-sm">
+            <div className="text-sm break-words">
               <span className="text-red-400">你的答案：</span>
               <span className="text-gray-300">{record.userTranslation}</span>
             </div>
 
             {/* Reference */}
-            <div className="text-sm">
+            <div className="text-sm break-words">
               <span className="text-green-400">参考答案：</span>
-              <span className="text-gray-300">{record.referenceTranslation}</span>
+              <span className="text-gray-300">{visibleReference(record) || '暂无参考译文'}</span>
             </div>
 
             {/* Practice count */}

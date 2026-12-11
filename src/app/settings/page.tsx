@@ -51,6 +51,7 @@ type TestState = 'idle' | 'loading' | 'ok' | 'warn' | 'fail';
 export default function SettingsPage() {
   const [config, setConfig] = useState<Config | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
 
   const [testState, setTestState] = useState<TestState>('idle');
   const [diagnose, setDiagnose] = useState<DiagnoseResult | null>(null);
@@ -73,7 +74,8 @@ export default function SettingsPage() {
   }, []);
 
   const chooseModel = useCallback((id: string) => {
-    updateSettings({ model: id });
+    const { saved } = updateSettings({ model: id });
+    setStorageWarning(saved ? null : '模型切换未保存：浏览器存储不可用，刷新后会恢复旧模型。');
   }, []);
 
   const runDiagnose = useCallback(async () => {
@@ -131,6 +133,12 @@ export default function SettingsPage() {
       </div>
 
       <main className="max-w-4xl mx-auto px-4 py-8 space-y-6">
+        {storageWarning && (
+          <div className="rounded-xl border border-yellow-500/20 bg-yellow-500/10 p-4 text-sm text-yellow-300" role="alert">
+            {storageWarning}
+          </div>
+        )}
+
         {/* 当前配置 */}
         <section className="bg-gray-800/50 rounded-xl p-6 border border-gray-700">
           <h2 className="text-lg font-semibold text-white mb-1">当前 API 配置</h2>
@@ -158,7 +166,7 @@ export default function SettingsPage() {
                 config.keyConfigured ? (
                   <span className="text-green-400">已配置</span>
                 ) : (
-                  <span className="text-red-400">未配置 —— 评分会失败</span>
+                  <span className="text-red-400">未配置 —— 仅本地初评可用，AI 精评不可用</span>
                 )
               ) : (
                 <span className="text-gray-500">…</span>
@@ -173,7 +181,7 @@ export default function SettingsPage() {
           <p className="text-sm text-gray-400 mb-5">
             选择存在这个浏览器里，即时生效、重启也不丢，并且会覆盖{' '}
             <code className="text-green-400">.env.local</code> 里的默认模型。
-            不同模型的耗时差距很大，可以切完用下面的「① 诊断」按钮对比。
+            当前保留实测更快的批改模型；旧版本保存的慢模型选择会自动迁移，无需手动调整。
           </p>
 
           <div className="space-y-3">
@@ -319,9 +327,9 @@ export default function SettingsPage() {
 {`# StepFun API（OpenAI 兼容）
 STEPFUN_API_KEY=你的API密钥
 STEPFUN_API_URL=https://api.stepfun.com/step_plan/v1
-# 默认模型：可填 step-3.7-flash 或 step-5-preview
-# 在「设置 → 批改模型」里选的会覆盖这个值
-STEPFUN_MODEL=step-3.7-flash`}
+# 默认模型：当前仅保留实测更快的 step-5-preview
+# 旧值 step-3.7-flash 会自动回落到该模型
+STEPFUN_MODEL=step-5-preview`}
           </pre>
           <p className="text-xs text-gray-500 mt-3">
             .env* 已在 .gitignore 中，密钥不会被提交。

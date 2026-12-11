@@ -93,7 +93,7 @@ export default function StatsDisplay({ records, progress }: Props) {
       <div className="bg-gray-700/30 rounded-lg p-5">
         <h3 className="text-sm font-medium text-gray-300 mb-4">分数分布</h3>
         <div className="flex items-end gap-1 h-24">
-          {[0, 10, 20, 30, 40, 50, 60, 70, 80, 90].map(band => {
+          {[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100].map(band => {
             const count = scoreDist[band] || 0;
             return (
               <div key={band} className="flex-1 flex flex-col items-center gap-1">
@@ -120,10 +120,10 @@ export default function StatsDisplay({ records, progress }: Props) {
             英译汉 ({dirStats.enZh.count}题)
           </h3>
           <div className="flex items-end gap-2">
-            <span className={`text-3xl font-bold ${dirStats.enZh.avg >= 60 ? 'text-green-400' : 'text-red-400'}`}>
-              {dirStats.enZh.avg || '-'}
+            <span className={`text-3xl font-bold ${dirStats.enZh.count === 0 ? 'text-gray-500' : dirStats.enZh.avg >= 60 ? 'text-green-400' : 'text-red-400'}`}>
+              {dirStats.enZh.count === 0 ? '-' : dirStats.enZh.avg}
             </span>
-            {dirStats.enZh.avg && <span className="text-sm text-gray-500 mb-1">/100 平均</span>}
+            {dirStats.enZh.count > 0 && <span className="text-sm text-gray-500 mb-1">/100 平均</span>}
           </div>
         </div>
         <div className="bg-gray-700/30 rounded-lg p-5">
@@ -131,10 +131,10 @@ export default function StatsDisplay({ records, progress }: Props) {
             汉译英 ({dirStats.zhEn.count}题)
           </h3>
           <div className="flex items-end gap-2">
-            <span className={`text-3xl font-bold ${dirStats.zhEn.avg >= 60 ? 'text-green-400' : 'text-red-400'}`}>
-              {dirStats.zhEn.avg || '-'}
+            <span className={`text-3xl font-bold ${dirStats.zhEn.count === 0 ? 'text-gray-500' : dirStats.zhEn.avg >= 60 ? 'text-green-400' : 'text-red-400'}`}>
+              {dirStats.zhEn.count === 0 ? '-' : dirStats.zhEn.avg}
             </span>
-            {dirStats.zhEn.avg && <span className="text-sm text-gray-500 mb-1">/100 平均</span>}
+            {dirStats.zhEn.count > 0 && <span className="text-sm text-gray-500 mb-1">/100 平均</span>}
           </div>
         </div>
       </div>

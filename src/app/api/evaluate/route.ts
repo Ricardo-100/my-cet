@@ -1,73 +1,26 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { EvaluateResult, Direction } from '@/lib/types';
-import { chat, type ChatResult } from '@/lib/stepfun';
+import { after, NextRequest, NextResponse } from 'next/server';
+import type { Direction, EvaluateResult } from '@/lib/types';
 import { looksLikeMojibake, repairMojibake } from '@/lib/encoding';
 import { getSentenceById } from '@/lib/data';
+import { localEvaluate, normalizeForExactComparison } from '@/lib/local-evaluate';
+import { AI_EVALUATION_TIMEOUT_MS, evaluateWithAi } from '@/lib/ai-evaluate';
+import {
+  cacheEvaluation,
+  createEvaluationCacheKey,
+  getCachedEvaluation,
+  getInFlightEvaluation,
+  reserveEvaluation,
+} from '@/lib/evaluation-cache';
+import { isEvaluateResult } from '@/lib/evaluation-result';
+import { resolveModel } from '@/lib/models';
+import { readLimitedJsonBody, RequestBodyTooLargeError } from '@/lib/request-body';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 120;
 
-/**
- * 批改接口。
- *
- * 相比旧版的三个关键修正：
- *
- * 1) 参考译文改为服务端按 sentenceId 查表，不再信任客户端传来的那份。
- *    题库在 data.ts 里是干净 UTF-8，查表能彻底绕开可能被 GBK 化的传输通道。
- *
- * 2) 解析 JSON 时只认 message.content。旧代码在 content 为空时回退取 reasoning，
- *    拿内心独白去 parse，必然失败（线上 "Failed to parse AI response" 的根因之一）。
- *
- * 3) 去掉了 `stop: ['```']`——拦不掉 reasoning，只会截断正常输出。
- */
-
-const EVAL_SYSTEM_PROMPT = `你是一个专业的英语-中文翻译批改老师，专门帮助中国学生提高四六级翻译能力。请根据以下评分标准，对学生的翻译进行评分和反馈。
-
-## 评分标准
-
-**准确性 (accuracy)** 0-100分：
-- 是否准确传达了原文的含义
-- 是否有误译、漏译或增译
-- 关键词汇、语法结构是否正确
-
-**流畅性 (fluency)** 0-100分：
-- 译文的语言是否自然流畅
-- 是否符合目标语言的表达习惯
-- 是否有语法错误或 Chinglish 问题
-
-**总分 (score)**：大约 60%准确性 + 40%流畅性的加权平均
-
-## 分数段说明
-- 90-100：接近完美，仅有细微风格差异
-- 75-89：良好，有少量小错误但不影响理解
-- 60-74：及格，有明显问题但整体可理解
-- 40-59：存在较大问题，但能表达基本意思
-- 0-39：大部分错误或完全错误
-
-## 反馈要求
-1. 鼓励性但具体指出错误
-2. 指出具体词汇/短语的改进空间
-3. 解释为什么参考译文更好
-4. 使用中文反馈
-5. 格式：总体评价 → 具体问题 → 改进建议
-
-请严格按照以下 JSON 格式回复（不要用 Markdown 代码块包裹）：
-
-{
-  "accuracy": 85,
-  "fluency": 90,
-  "score": 87,
-  "feedback": "总体评价...具体问题...改进建议...",
-  "reference": "优化后的翻译/参考译文"
-}`;
-
-const LANG_MAP: Record<string, { source: string; target: string }> = {
-  'en-zh': { source: '英文', target: '中文' },
-  'zh-en': { source: '中文', target: '英文' },
-};
-
-/** 低于这个还原置信度就不评分了——拿乱码打分比不打分更糟 */
 const MIN_REPAIR_CONFIDENCE = 0.9;
+const MAX_BODY_BYTES = 64 * 1024;
 
 interface RequestBody {
   sentenceId?: string;
@@ -75,77 +28,146 @@ interface RequestBody {
   userTranslation?: string;
   referenceTranslation?: string;
   direction?: Direction;
-  /** 要用的模型；不在白名单会被忽略并回落默认值 */
   model?: string;
+  waitForAi?: boolean;
+  pollOnly?: boolean;
 }
 
-/** 去掉首尾 Markdown 代码围栏 */
-function stripCodeFences(text: string): string {
-  return text
-    .replace(/^\s*```(?:json)?\s*/i, '')
-    .replace(/```\s*$/, '')
-    .trim();
+interface Timings {
+  prepare: number;
+  llm: number;
+  firstRequest: number;
+  continuation: number;
+  parse: number;
 }
 
-/** 依次尝试：整串 parse → 截取第一个 {...} → 失败 */
-function parseJsonPayload(text: string): unknown | null {
-  const cleaned = stripCodeFences(text);
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    // 继续往下试
-  }
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start !== -1 && end > start) {
-    try {
-      return JSON.parse(cleaned.slice(start, end + 1));
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function clampScore(value: unknown, fallback: number): number {
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, Math.min(100, Math.round(n)));
-}
-
-/** 方向决定「哪些字段本该是中文」，只对这些字段做乱码判定，避免误伤英文 */
 function chineseFieldsFor(direction: Direction): ('sourceText' | 'userTranslation' | 'referenceTranslation')[] {
   return direction === 'en-zh'
     ? ['userTranslation', 'referenceTranslation']
     : ['sourceText'];
 }
 
+function buildResponse(
+  result: EvaluateResult,
+  startedAt: number,
+  timings: Timings,
+  options: { cacheHit?: boolean; modelUsed?: string | null } = {}
+): NextResponse {
+  const total = Date.now() - startedAt;
+  const safeResult: EvaluateResult = isEvaluateResult(result)
+    ? result
+    : {
+        score: 60,
+        accuracy: 60,
+        fluency: 60,
+        feedback: '本地快速评估：评分结果异常，已返回安全的基础评估。',
+        reference: '',
+        source: 'local',
+        aiPending: false,
+      };
+  const response = NextResponse.json({
+    ...safeResult,
+    timing: {
+      total,
+      prepareMs: timings.prepare,
+      llmMs: timings.llm,
+      llmFirstRequestMs: timings.firstRequest,
+      llmContinuationMs: timings.continuation,
+      parseMs: timings.parse,
+      cacheHit: Boolean(options.cacheHit),
+    },
+    modelUsed: options.modelUsed ?? null,
+  }, { headers: { 'Cache-Control': 'no-store' } });
+
+  response.headers.set(
+    'Server-Timing',
+    [
+      `prepare;dur=${timings.prepare}`,
+      `llm-first;dur=${timings.firstRequest}`,
+      `llm-continuation;dur=${timings.continuation}`,
+      `llm-total;dur=${timings.llm}`,
+      `parse;dur=${timings.parse}`,
+      `total;dur=${total}`,
+    ].join(', ')
+  );
+  return response;
+}
+
+async function waitForReservation<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function POST(request: NextRequest) {
   const startedAt = Date.now();
-  const timings = { prepare: 0, llm: 0, firstRequest: 0, continuation: 0, parse: 0 };
-  let parseStart = 0;
+  const timings: Timings = { prepare: 0, llm: 0, firstRequest: 0, continuation: 0, parse: 0 };
 
-  let body: RequestBody;
-  try {
-    body = (await request.json()) as RequestBody;
-  } catch {
-    return NextResponse.json({ error: '请求体不是合法 JSON' }, { status: 400 });
+  if (!request.headers.get('content-type')?.includes('application/json')) {
+    return NextResponse.json({ error: '请求必须使用 application/json' }, { status: 415 });
   }
 
-  const requestedDirection: Direction =
-    body.direction === 'zh-en' ? 'zh-en' : 'en-zh';
+  let rawBody: unknown;
+  try {
+    rawBody = await readLimitedJsonBody(request, MAX_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return NextResponse.json({ error: '请求体过大' }, { status: 413 });
+    }
+    return NextResponse.json({ error: '请求体不是合法 JSON' }, { status: 400 });
+  }
+  if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
+    return NextResponse.json({ error: '请求体必须是 JSON 对象' }, { status: 400 });
+  }
+  const body = rawBody as RequestBody;
+  if (body.direction !== undefined && body.direction !== 'en-zh' && body.direction !== 'zh-en') {
+    return NextResponse.json({ error: '翻译方向无效' }, { status: 400 });
+  }
+  if (body.model !== undefined && typeof body.model !== 'string') {
+    return NextResponse.json({ error: '模型参数无效' }, { status: 400 });
+  }
+  if (body.waitForAi !== undefined && typeof body.waitForAi !== 'boolean') {
+    return NextResponse.json({ error: 'waitForAi 参数无效' }, { status: 400 });
+  }
+  if (body.pollOnly !== undefined && typeof body.pollOnly !== 'boolean') {
+    return NextResponse.json({ error: 'pollOnly 参数无效' }, { status: 400 });
+  }
+  if (body.waitForAi === true && body.pollOnly === true) {
+    return NextResponse.json({ error: 'waitForAi 与 pollOnly 不能同时为 true' }, { status: 400 });
+  }
+  for (const field of ['sourceText', 'userTranslation', 'referenceTranslation', 'sentenceId'] as const) {
+    if (body[field] !== undefined && typeof body[field] !== 'string') {
+      return NextResponse.json({ error: `${field} 必须是字符串` }, { status: 400 });
+    }
+  }
 
-  // 题库优先：服务端查表拿到权威的原文与参考译文
-  const known = body.sentenceId ? getSentenceById(body.sentenceId) : undefined;
+  const requestedDirection: Direction = body.direction === 'zh-en' ? 'zh-en' : 'en-zh';
+  const sentenceId = typeof body.sentenceId === 'string' ? body.sentenceId : undefined;
+  if (sentenceId && sentenceId.length > 120) {
+    return NextResponse.json({ error: '题目 ID 过长' }, { status: 400 });
+  }
+  const known = sentenceId ? getSentenceById(sentenceId) : undefined;
+  if (sentenceId && !known && !sentenceId.startsWith('custom-')) {
+    return NextResponse.json({ error: '未知题目 ID' }, { status: 404 });
+  }
   const direction: Direction = known?.direction ?? requestedDirection;
-
-  const sourceText = known?.text ?? body.sourceText ?? '';
-  const referenceTranslation = known
+  const sourceText = known?.text ?? (typeof body.sourceText === 'string' ? body.sourceText : '');
+  const knownReference = known
     ? direction === 'en-zh'
       ? known.zhReference ?? ''
       : known.enOriginal ?? ''
-    : body.referenceTranslation ?? '';
-  const userTranslation = body.userTranslation ?? '';
+    : '';
+  const clientReference = typeof body.referenceTranslation === 'string' ? body.referenceTranslation : '';
+  const referenceTranslation = known ? knownReference : clientReference;
+  const userTranslation = typeof body.userTranslation === 'string' ? body.userTranslation : '';
 
   if (!sourceText.trim() || !userTranslation.trim()) {
     return NextResponse.json(
@@ -153,19 +175,17 @@ export async function POST(request: NextRequest) {
       { status: 400 }
     );
   }
+  if (sourceText.length > 4000 || userTranslation.length > 4000 || referenceTranslation.length > 4000) {
+    return NextResponse.json(
+      { error: '原文、译文或参考译文过长，请将单次提交控制在 4000 字符以内' },
+      { status: 413 }
+    );
+  }
 
-  // 客户端传来的字段可能已被 GBK 化，尝试还原
-  const repairTargets = chineseFieldsFor(direction);
-  const fixed: Record<string, string> = {
-    sourceText,
-    userTranslation,
-    referenceTranslation,
-  };
-
-  for (const field of repairTargets) {
+  const fixed: Record<string, string> = { sourceText, userTranslation, referenceTranslation };
+  for (const field of chineseFieldsFor(direction)) {
     const value = fixed[field];
     if (!looksLikeMojibake(value)) continue;
-
     const repair = repairMojibake(value);
     if (repair.confidence < MIN_REPAIR_CONFIDENCE) {
       return NextResponse.json(
@@ -181,134 +201,139 @@ export async function POST(request: NextRequest) {
       );
     }
     fixed[field] = repair.text;
-    console.warn(`[evaluate] 字段 ${field} 检出乱码，已还原置信度 ${repair.confidence.toFixed(2)}`);
   }
-
-  const langs = LANG_MAP[direction] ?? LANG_MAP['en-zh'];
   timings.prepare = Date.now() - startedAt;
 
-  const userPrompt = `## 翻译批改任务
+  if (
+    fixed.referenceTranslation.trim() &&
+    normalizeForExactComparison(fixed.userTranslation) === normalizeForExactComparison(fixed.referenceTranslation)
+  ) {
+    return buildResponse({
+      score: 100,
+      accuracy: 100,
+      fluency: 100,
+      feedback: '与参考译文完全一致，语义和表达都很准确。保持这个完成质量！',
+      reference: fixed.referenceTranslation,
+      vocab: known?.vocab ?? [],
+      source: 'exact',
+      aiPending: false,
+    }, startedAt, timings);
+  }
 
-**原文 (${langs.source})：**
-${fixed.sourceText}
+  const model = resolveModel(body.model);
+  const cacheKey = createEvaluationCacheKey({
+    direction,
+    sourceText: fixed.sourceText,
+    userTranslation: fixed.userTranslation,
+    referenceTranslation: fixed.referenceTranslation,
+    vocab: known?.vocab ?? [],
+    model,
+  });
+  const cached = getCachedEvaluation(cacheKey);
+  if (cached) {
+    Object.assign(timings, cached.timings);
+    return buildResponse(cached.result, startedAt, timings, { cacheHit: true, modelUsed: model });
+  }
 
-**学生翻译 (${langs.target})：**
-${fixed.userTranslation}
+  const local = localEvaluate({
+    direction,
+    sourceText: fixed.sourceText,
+    userTranslation: fixed.userTranslation,
+    referenceTranslation: fixed.referenceTranslation,
+    vocab: known?.vocab ?? [],
+  });
 
-**参考译文：**
-${fixed.referenceTranslation || '（无）'}
+  if (body.pollOnly === true) {
+    const latest = getCachedEvaluation(cacheKey);
+    if (latest) {
+      Object.assign(timings, latest.timings);
+      return buildResponse(latest.result, startedAt, timings, { cacheHit: true, modelUsed: model });
+    }
+    const pending = Boolean(getInFlightEvaluation(cacheKey));
+    local.aiPending = pending;
+    if (!pending) {
+      local.feedback = local.feedback.replace('AI 精评正在后台生成。', 'AI 精评暂不可用，当前保留本地初评。');
+    }
+    return buildResponse(local, startedAt, timings);
+  }
 
-请按照评分标准严格评分，并用 JSON 格式输出结果。`;
+  const aiInput = {
+    direction,
+    sourceText: fixed.sourceText,
+    userTranslation: fixed.userTranslation,
+    referenceTranslation: fixed.referenceTranslation,
+    vocab: known?.vocab ?? [],
+    hints: known?.hints ?? [],
+    model,
+  };
 
-  let result: ChatPayload;
-  let completion: ChatResult | null = null;
-  try {
-    completion = await chat({
-      system: EVAL_SYSTEM_PROMPT,
-      user: userPrompt,
-      json: true,
-      maxTokens: 2048,
-      model: body.model,
+  const refineTask = async (signal?: AbortSignal) => {
+    const aiTimings = { firstRequest: 0, continuation: 0, parse: 0 };
+    const result = await evaluateWithAi({
+      ...aiInput,
+      signal,
+      onTimings: (reported) => {
+        Object.assign(aiTimings, reported);
+      },
     });
-    timings.llm = Date.now() - startedAt - timings.prepare;
-    timings.firstRequest = completion.durations.firstRequest;
-    timings.continuation = completion.durations.continuationRequest;
+    if (result && fixed.referenceTranslation) result.reference = fixed.referenceTranslation;
+    const conservativeNearExact = normalizeForExactComparison(fixed.userTranslation).toLowerCase() ===
+      normalizeForExactComparison(fixed.referenceTranslation).toLowerCase();
+    const extremelyAnomalous = result !== null && result.score <= 1 && result.accuracy <= 1 && result.fluency <= 1;
+    if (result && ((conservativeNearExact && result.score < 70) || (local.score >= 99 && extremelyAnomalous))) {
+      console.error('[evaluate] Discarded inconsistent AI score for near-exact translation', {
+        localScore: local.score,
+        aiScore: result.score,
+      });
+      return null;
+    }
+    if (result) cacheEvaluation(cacheKey, result, aiTimings);
+    return result ? { result, timings: aiTimings } : null;
+  };
 
-    if (!completion.content.trim()) {
-      return NextResponse.json(
-        {
-          error: 'AI 未返回有效内容（可能是 token 预算被思考过程占满）',
-          detail: {
-            finishReason: completion.finishReason,
-            truncated: completion.truncated,
-            usedContinuation: completion.usedContinuation,
-          },
-        },
-        { status: 502 }
+  if (body.waitForAi === true) {
+    const aiStarted = Date.now();
+    const reservation = reserveEvaluation(cacheKey, () => refineTask(request.signal));
+    if (!reservation) {
+      return buildResponse(
+        { ...local, aiPending: false, feedback: local.feedback.replace('AI 精评正在后台生成。', 'AI 精评并发已满，当前保留本地初评。') },
+        startedAt,
+        timings,
+        { modelUsed: null }
       );
     }
-
-    parseStart = Date.now();
-    const parsed = parseJsonPayload(completion.content);
-    if (!parsed || typeof parsed !== 'object') {
-      console.error('[evaluate] JSON 解析失败，原始内容：', completion.content.slice(0, 1000));
-      return NextResponse.json(
-        { error: '无法解析 AI 评分结果，请稍后重试' },
-        { status: 502 }
-      );
+    reservation.start();
+    const aiResult = await waitForReservation(reservation.promise, AI_EVALUATION_TIMEOUT_MS);
+    timings.llm = Date.now() - aiStarted;
+    if (aiResult) {
+      Object.assign(timings, aiResult.timings);
+      return buildResponse(aiResult.result, startedAt, timings, { modelUsed: model });
     }
-
-    const p = parsed as Record<string, unknown>;
-    const accuracy = clampScore(p.accuracy, 0);
-    const fluency = clampScore(p.fluency, 0);
-    // score 缺失时按 60/40 权重复算，别让前端拿到 undefined
-    const score =
-      p.score === undefined || p.score === null
-        ? Math.round(accuracy * 0.6 + fluency * 0.4)
-        : clampScore(p.score, Math.round(accuracy * 0.6 + fluency * 0.4));
-
-    const feedback = typeof p.feedback === 'string' ? p.feedback : '';
-    if (!feedback.trim()) {
-      return NextResponse.json(
-        { error: 'AI 返回的评分缺少反馈内容，请重试' },
-        { status: 502 }
-      );
-    }
-
-    result = {
-      score,
-      accuracy,
-      fluency,
-      feedback,
-      reference: typeof p.reference === 'string' ? p.reference : fixed.referenceTranslation,
-      vocab: Array.isArray(p.vocab) ? p.vocab.map(String) : [],
-    };
-  } catch (error) {
-    console.error('[evaluate] 调用失败：', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : '评分失败，请重试' },
-      { status: 500 }
+    return buildResponse(
+      { ...local, aiPending: false, feedback: local.feedback.replace('AI 精评正在后台生成。', 'AI 精评暂不可用，请稍后重试。') },
+      startedAt,
+      timings,
+      { modelUsed: null }
     );
   }
 
-  timings.parse = Date.now() - parseStart;
+  const reservation = reserveEvaluation(cacheKey, () => refineTask());
+  if (reservation) {
+    try {
+      after(async () => {
+        reservation.start();
+        await reservation.promise;
+      });
+      local.aiPending = true;
+    } catch {
+      reservation.cancel();
+      local.aiPending = false;
+      local.feedback = local.feedback.replace('AI 精评正在后台生成。', 'AI 精评暂不可用，请稍后重试。');
+    }
+  } else {
+    local.aiPending = false;
+    local.feedback = local.feedback.replace('AI 精评正在后台生成。', 'AI 精评并发已满，当前保留本地初评。');
+  }
 
-  const response = NextResponse.json({
-    ...result,
-    // 诊断字段：前端用不到，排查"为什么慢"时看这里
-    timing: {
-      total: Date.now() - startedAt,
-      prepareMs: timings.prepare,
-      llmMs: timings.llm,
-      llmFirstRequestMs: timings.firstRequest,
-      llmContinuationMs: timings.continuation,
-      parseMs: timings.parse,
-    },
-    model: completion
-      ? {
-          usedContinuation: completion.usedContinuation,
-          finishReason: completion.finishReason,
-          truncated: completion.truncated,
-          responseId: completion.responseId,
-          usage: completion.usage,
-        }
-      : null,
-    modelUsed: completion ? completion.modelUsed : null,
-  });
-
-  response.headers.set(
-    'Server-Timing',
-    [
-      `prepare;dur=${timings.prepare}`,
-      `llm-first;dur=${timings.firstRequest}`,
-      `llm-continuation;dur=${timings.continuation}`,
-      `llm-total;dur=${timings.llm}`,
-      `parse;dur=${timings.parse}`,
-      `total;dur=${Date.now() - startedAt}`,
-    ].join(', ')
-  );
-
-  return response;
+  return buildResponse(local, startedAt, timings);
 }
-
-type ChatPayload = EvaluateResult;

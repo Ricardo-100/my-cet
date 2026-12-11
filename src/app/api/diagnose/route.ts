@@ -33,6 +33,7 @@ export async function GET(request: NextRequest) {
       json: true,
       maxTokens: 1024,
       model: requested ?? undefined,
+      signal: request.signal,
     });
 
     let echo = '';
@@ -87,12 +88,13 @@ export async function GET(request: NextRequest) {
       reasoningExcerpt: result.reasoning.slice(0, 200),
     });
   } catch (error) {
+    const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
     return NextResponse.json(
       {
-        error: error instanceof Error ? error.message : '诊断失败',
+        error: isTimeout ? '诊断超时，请稍后重试' : error instanceof Error ? error.message : '诊断失败',
         hint: '若提示 STEPFUN_API_KEY 未配置，请检查 .env.local',
       },
-      { status: 500 }
+      { status: isTimeout ? 504 : 500 }
     );
   }
 }

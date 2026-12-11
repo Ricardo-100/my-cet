@@ -1,7 +1,9 @@
 import {
   AppState,
+  EvaluateResult,
   Sentence,
   TranslationRecord,
+  WrongRecord,
   Direction,
   Difficulty,
 } from './types';
@@ -9,6 +11,9 @@ import { resolveModel } from './models';
 
 export const STATE_KEY = 'cet_translation_app';
 export const CUSTOM_KEY = 'cet_custom_sentences';
+const MAX_CUSTOM_SENTENCES = 500;
+const MAX_ACTIVE_CUSTOM_SENTENCES = 5000;
+const MAX_TEXT_LENGTH = 4000;
 
 /** 从 localStorage 读原始字符串；服务端或抛错时一律返回 null */
 function readRaw(key: string): string | null {
@@ -19,11 +24,12 @@ function readRaw(key: string): string | null {
   }
 }
 
-function writeRaw(key: string, value: string): void {
+function writeRaw(key: string, value: string): boolean {
   try {
     localStorage.setItem(key, value);
+    return true;
   } catch {
-    // 存储满或隐私模式，静默失败
+    return false;
   }
 }
 
@@ -41,6 +47,7 @@ export function createDefaultState(): AppState {
     progress: {
       totalPractices: 0,
       averageScore: 0,
+      totalScore: 0,
       bestStreak: 0,
       currentStreak: 0,
       lastPracticed: 0,
@@ -50,50 +57,106 @@ export function createDefaultState(): AppState {
       direction: 'en-zh',
       // 真题题库是六级的，用 mixed 才能抽到；new users 默认 mixed
       difficulty: 'mixed',
-      model: 'step-3.7-flash',
+      model: 'step-5-preview',
     },
   };
 }
 
 function parseState(raw: string | null): AppState {
-  if (!raw) return createDefaultState();
+  const defaults = createDefaultState();
+  if (!raw) return defaults;
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw) as Partial<AppState>;
+    const previousTotal = typeof parsed.progress?.totalPractices === 'number' && Number.isFinite(parsed.progress.totalPractices)
+      ? Math.max(0, Math.floor(parsed.progress.totalPractices))
+      : 0;
+    const scoreHistory = Array.isArray(parsed.progress?.scoreHistory)
+      ? parsed.progress.scoreHistory.filter((score): score is number => typeof score === 'number' && Number.isFinite(score))
+      : [];
+    const historyTotal = scoreHistory.reduce((sum, score) => sum + score, 0);
+    const totalScore = typeof parsed.progress?.totalScore === 'number' && Number.isFinite(parsed.progress.totalScore)
+      ? parsed.progress.totalScore
+      : scoreHistory.length === previousTotal && previousTotal > 0
+        ? historyTotal
+        : (typeof parsed.progress?.averageScore === 'number' ? parsed.progress.averageScore : 0) * previousTotal;
     return {
-      ...createDefaultState(),
+      ...defaults,
       ...parsed,
+      records: Array.isArray(parsed.records) ? parsed.records : [],
+      wrongRecords: Array.isArray(parsed.wrongRecords) ? parsed.wrongRecords : [],
       // settings 和 progress 都必须深合并：老数据是整体替换，
       // 新增字段（如 model）会被旧数据里的同名字段顶掉，导致读到 undefined
       settings: {
-        ...createDefaultState().settings,
+        ...defaults.settings,
         ...(parsed.settings || {}),
-        // 模型名一律过白名单，老数据不会让界面停在一个失效选项上
+        direction: parsed.settings?.direction === 'zh-en' ? 'zh-en' : 'en-zh',
+        difficulty: parsed.settings?.difficulty === 'cet4' || parsed.settings?.difficulty === 'cet6'
+          ? parsed.settings.difficulty
+          : 'mixed',
         model: resolveModel(parsed.settings?.model),
       },
       progress: {
-        ...createDefaultState().progress,
+        ...defaults.progress,
         ...(parsed.progress || {}),
-        scoreHistory: parsed.progress?.scoreHistory || [],
+        totalScore,
+        scoreHistory,
       },
     };
   } catch {
-    return createDefaultState();
+    return defaults;
+  }
+}
+
+function readCustomSentenceData(raw: string | null): { raw: unknown[]; entries: Array<{ sentence: Sentence; index: number }> } {
+  if (!raw) return { raw: [], entries: [] };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return { raw: [], entries: [] };
+    const entries: Array<{ sentence: Sentence; index: number }> = [];
+    parsed.forEach((item, index) => {
+      if (typeof item !== 'object' || item === null) return;
+      const sentence = item as Partial<Sentence>;
+      if (
+        typeof sentence.id === 'string' && sentence.id.startsWith('custom-') &&
+        typeof sentence.text === 'string' && sentence.text.trim().length > 0 &&
+        (sentence.direction === 'en-zh' || sentence.direction === 'zh-en') &&
+        (sentence.difficulty === 'cet4' || sentence.difficulty === 'cet6' || sentence.difficulty === 'mixed')
+      ) {
+        entries.push({ sentence: item as Sentence, index });
+      }
+    });
+    return { raw: parsed, entries };
+  } catch {
+    return { raw: [], entries: [] };
   }
 }
 
 function parseCustomSentences(raw: string | null): Sentence[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as Sentence[]) : [];
-  } catch {
-    return [];
-  }
+  return readCustomSentenceData(raw).entries.map(({ sentence }) => sentence);
 }
 
-function saveState(state: AppState): void {
-  writeRaw(STATE_KEY, JSON.stringify(state));
-  emitStoreChange();
+function limitCustomSentences(sentences: Sentence[]): { sentences: Sentence[]; skipped: number } {
+  const active: Sentence[] = [];
+  let skipped = 0;
+  for (const sentence of sentences) {
+    if (
+      sentence.text.length > MAX_TEXT_LENGTH ||
+      (sentence.enOriginal?.length ?? 0) > MAX_TEXT_LENGTH ||
+      (sentence.zhReference?.length ?? 0) > MAX_TEXT_LENGTH ||
+      active.length >= MAX_ACTIVE_CUSTOM_SENTENCES
+    ) {
+      skipped++;
+      continue;
+    }
+    active.push(sentence);
+  }
+  return { sentences: active, skipped };
+}
+
+function saveState(state: AppState): boolean {
+  const saved = writeRaw(STATE_KEY, JSON.stringify(state));
+  if (saved) emitStoreChange();
+  return saved;
 }
 
 // === 外部 store：让 useSyncExternalStore 能订阅 localStorage ===
@@ -127,6 +190,8 @@ export interface ClientData {
   state: AppState;
   /** 自定义题目数量 */
   customCount: number;
+  /** 因旧数据超长或超过接口上限而暂时停用的自定义题目数量 */
+  customSkipped: number;
   /** 自定义题目本体，题库页要用；内置题库在 data.ts，是静态的、不走这里 */
   customSentences: Sentence[];
 }
@@ -145,134 +210,333 @@ export function readClientData(): ClientData {
   if (snapshotCache && snapshotCache.key === key) return snapshotCache.data;
 
   // 只解析一次自定义题目，数量和数组共用同一份
-  const sentences = parseCustomSentences(customRaw);
+  const { sentences, skipped } = limitCustomSentences(parseCustomSentences(customRaw));
 
   const data: ClientData = {
     state: parseState(stateRaw),
     customCount: sentences.length,
+    customSkipped: skipped,
     customSentences: sentences,
   };
   snapshotCache = { key, data };
   return data;
 }
 
+const serverSnapshot: ClientData = {
+  state: createDefaultState(),
+  customCount: 0,
+  customSkipped: 0,
+  customSentences: [],
+};
+
 /** 服务端快照：与客户端首帧渲染保持一致 */
 export function readClientDataOnServer(): ClientData {
-  return { state: createDefaultState(), customCount: 0, customSentences: [] };
+  return serverSnapshot;
 }
 
 export function getState(): AppState {
   return readClientData().state;
 }
 
-export function getCustomSentences(): Sentence[] {
-  return parseCustomSentences(readRaw(CUSTOM_KEY));
+function cloneState(state: AppState): AppState {
+  return JSON.parse(JSON.stringify(state)) as AppState;
+}
+
+export function getReferenceTranslation(sentence: Sentence): string {
+  const value = sentence.direction === 'en-zh'
+    ? sentence.zhReference
+    : sentence.enOriginal;
+  return typeof value === 'string' ? value : '';
+}
+
+function createRecordId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `record-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function recalculateStreaks(records: TranslationRecord[]): { currentStreak: number; bestStreak: number } {
+  const ordered = [...records].sort((left, right) =>
+    left.timestamp - right.timestamp || (left.historyIndex ?? 0) - (right.historyIndex ?? 0)
+  );
+  let currentStreak = 0;
+  let bestStreak = 0;
+  for (const record of ordered) {
+    if (record.source === 'local') continue;
+    currentStreak = record.score >= 70 ? currentStreak + 1 : 0;
+    bestStreak = Math.max(bestStreak, currentStreak);
+  }
+  return { currentStreak, bestStreak };
+}
+
+function customSentenceKey(sentence: Sentence): string {
+  return `${sentence.direction}:${sentence.text.trim().toLocaleLowerCase()}`;
 }
 
 export function updateSettings(
   updates: Partial<{ direction: Direction; difficulty: Difficulty; model: string }>
-): AppState {
-  const state = getState();
+): { state: AppState; saved: boolean } {
+  const state = cloneState(getState());
   state.settings = {
     ...state.settings,
     ...updates,
     // 模型名过白名单，别把乱七八糟的值写进存储
     model: resolveModel(updates.model ?? state.settings.model),
   };
-  saveState(state);
-  return state;
+  const saved = saveState(state);
+  return { state, saved };
+}
+
+function hasReference(sentence: Sentence): boolean {
+  const value = sentence.direction === 'en-zh'
+    ? sentence.zhReference
+    : sentence.enOriginal;
+  return typeof value === 'string' && Boolean(value.trim());
+}
+
+function withReference(sentence: Sentence, reference: string): Sentence {
+  return sentence.direction === 'en-zh'
+    ? { ...sentence, zhReference: reference }
+    : { ...sentence, enOriginal: reference };
 }
 
 export function addCustomSentences(
   items: { source: string; reference: string; direction: Direction; difficulty: string }[]
-): Sentence[] {
-  const existing = getCustomSentences();
+): { added: number; updated: number; skipped: number; limited: number; rejected: number; saved: boolean; sentences: Sentence[] } {
+  const { raw: storedSentences, entries } = readCustomSentenceData(readRaw(CUSTOM_KEY));
+  const sentences = entries.map(({ sentence }) => sentence);
+  const rawIndices = entries.map(({ index }) => index);
   const now = Date.now();
-  const newItems: Sentence[] = items.map((item, i) => {
-    const base = {
-      id: `custom-${now}-${i}`,
-      text: item.source,
+  let added = 0;
+  let updated = 0;
+  let skipped = 0;
+  let limited = 0;
+  let rejected = 0;
+
+  for (const [index, item] of items.entries()) {
+    const source = item.source.trim();
+    const reference = item.reference.trim();
+    if (!source) continue;
+    if (source.length > 4000 || reference.length > 4000) {
+      rejected++;
+      continue;
+    }
+    const key = `${item.direction}:${source.toLocaleLowerCase()}`;
+    const matches = sentences
+      .map((sentence, sentenceIndex) => ({ sentence, sentenceIndex }))
+      .filter(({ sentence }) => customSentenceKey(sentence) === key);
+
+    if (matches.length > 0) {
+      const target = reference
+        ? matches.find(({ sentence }) => !hasReference(sentence))
+        : undefined;
+      if (target && reference) {
+        const updatedSentence = withReference(target.sentence, reference);
+        sentences[target.sentenceIndex] = updatedSentence;
+        storedSentences[rawIndices[target.sentenceIndex]] = updatedSentence;
+        updated++;
+      } else {
+        skipped++;
+      }
+      continue;
+    }
+
+    if (sentences.length >= MAX_CUSTOM_SENTENCES) {
+      limited++;
+      continue;
+    }
+
+    const base: Sentence = {
+      id: `custom-${now}-${index}`,
+      text: source,
       direction: item.direction,
       difficulty: item.difficulty as 'cet4' | 'cet6' | 'mixed',
-      vocab: [] as string[],
+      vocab: [],
     };
-    const reference = item.reference.trim();
-    return item.direction === 'zh-en'
-      ? { ...base, zhReference: item.source, enOriginal: reference || undefined }
-      : { ...base, enOriginal: item.source, zhReference: reference || undefined };
-  });
+    const sentence = item.direction === 'zh-en'
+      ? { ...base, zhReference: source, enOriginal: reference || undefined }
+      : { ...base, enOriginal: source, zhReference: reference || undefined };
+    sentences.push(sentence);
+    rawIndices.push(storedSentences.length);
+    storedSentences.push(sentence);
+    added++;
+  }
 
-  const combined = [...existing, ...newItems];
-  writeRaw(CUSTOM_KEY, JSON.stringify(combined));
-  emitStoreChange();
-  return combined;
+  const saved = writeRaw(CUSTOM_KEY, JSON.stringify(storedSentences));
+  if (saved) emitStoreChange();
+  return { added, updated, skipped, limited, rejected, saved, sentences };
 }
 
-export function addRecord(record: TranslationRecord): AppState {
-  const state = getState();
-  state.records.unshift(record);
+export function addRecord(record: TranslationRecord): { state: AppState; saved: boolean; recordId: string } {
+  const state = cloneState(getState());
+  const recordId = record.id ?? createRecordId();
+  const historyIndex = state.progress.scoreHistory.length;
+  const storedRecord: TranslationRecord = { ...record, id: recordId, historyIndex };
+  state.records.unshift(storedRecord);
 
   // Update progress
   state.progress.totalPractices++;
-  state.progress.scoreHistory.push(record.score);
-  const sum = state.progress.scoreHistory.reduce((a, b) => a + b, 0);
-  state.progress.averageScore = Math.round(sum / state.progress.scoreHistory.length);
+  state.progress.totalScore = (state.progress.totalScore ?? 0) + storedRecord.score;
+  state.progress.scoreHistory.push(storedRecord.score);
+  state.progress.averageScore = Math.round(
+    state.progress.totalScore / state.progress.totalPractices
+  );
   state.progress.lastPracticed = Date.now();
 
-  // Streak logic
-  if (record.score >= 70) {
-    state.progress.currentStreak++;
-    if (state.progress.currentStreak > state.progress.bestStreak) {
-      state.progress.bestStreak = state.progress.currentStreak;
+  // 本地初评只用于即时反馈；未确认前不改变连续优秀记录。
+  if (storedRecord.source !== 'local') {
+    if (storedRecord.score >= 70) {
+      state.progress.currentStreak++;
+      if (state.progress.currentStreak > state.progress.bestStreak) {
+        state.progress.bestStreak = state.progress.currentStreak;
+      }
+    } else {
+      state.progress.currentStreak = 0;
     }
-  } else {
-    state.progress.currentStreak = 0;
   }
 
-  // Add to wrong records if score < 70
-  if (record.score < 70) {
-    const existing = state.wrongRecords.find(w => w.sentenceId === record.sentenceId);
+  // 本地初评达标只标记为 provisional，不能据此移出错题集。
+  if (storedRecord.score >= 70 && storedRecord.source !== 'local') {
+    state.wrongRecords = state.wrongRecords.filter(w => w.sentenceId !== storedRecord.sentenceId);
+  } else if (storedRecord.score < 70) {
+    const existing = state.wrongRecords.find(w => w.sentenceId === storedRecord.sentenceId);
     if (existing) {
       existing.practiceCount++;
       existing.lastReviewed = Date.now();
-      existing.userTranslation = record.userTranslation;
-      existing.score = record.score;
-      existing.accuracy = record.accuracy;
-      existing.fluency = record.fluency;
-      existing.feedback = record.feedback;
-      existing.timestamp = record.timestamp;
+      existing.id = storedRecord.id;
+      existing.historyIndex = storedRecord.historyIndex;
+      existing.userTranslation = storedRecord.userTranslation;
+      existing.referenceTranslation = storedRecord.referenceTranslation;
+      existing.score = storedRecord.score;
+      existing.accuracy = storedRecord.accuracy;
+      existing.fluency = storedRecord.fluency;
+      existing.feedback = storedRecord.feedback;
+      existing.timestamp = storedRecord.timestamp;
       existing.isWrong = true;
+      existing.source = storedRecord.source ?? existing.source;
+      existing.aiPending = storedRecord.aiPending ?? existing.aiPending;
+      existing.difficulty = storedRecord.difficulty ?? existing.difficulty;
+      existing.vocab = storedRecord.vocab ?? existing.vocab;
+      existing.hints = storedRecord.hints ?? existing.hints;
+      existing.exam = storedRecord.exam ?? existing.exam;
+      existing.paper = storedRecord.paper ?? existing.paper;
     } else {
       state.wrongRecords.unshift({
-        ...record,
+        ...storedRecord,
         practiceCount: 1,
         lastReviewed: Date.now(),
       });
     }
   }
 
-  saveState(state);
-  return state;
+  const saved = saveState(state);
+  return { state, saved, recordId };
 }
 
-export function removeWrongRecord(sentenceId: string): AppState {
-  const state = getState();
+export function updateRecordEvaluation(
+  recordId: string,
+  result: EvaluateResult
+): { state: AppState; saved: boolean; updated: boolean } {
+  const state = cloneState(getState());
+  const index = state.records.findIndex((record) => record.id === recordId);
+  if (index === -1) return { state, saved: false, updated: false };
+
+  const previous = state.records[index];
+  const updatedRecord: TranslationRecord = {
+    ...previous,
+    score: result.score,
+    accuracy: result.accuracy,
+    fluency: result.fluency,
+    feedback: result.feedback,
+    referenceTranslation: result.reference.trim() || previous.referenceTranslation,
+    vocab: result.vocab ?? previous.vocab,
+    source: result.source,
+    aiPending: result.aiPending,
+    isWrong: result.score < 70,
+  };
+  state.records[index] = updatedRecord;
+  state.progress.totalScore = (state.progress.totalScore ?? 0) + result.score - previous.score;
+  if (previous.historyIndex !== undefined && previous.historyIndex < state.progress.scoreHistory.length) {
+    state.progress.scoreHistory[previous.historyIndex] = result.score;
+  }
+  state.progress.averageScore = state.progress.totalPractices > 0
+    ? Math.round(state.progress.totalScore / state.progress.totalPractices)
+    : 0;
+  const streaks = recalculateStreaks(state.records);
+  state.progress.currentStreak = streaks.currentStreak;
+  state.progress.bestStreak = streaks.bestStreak;
+
+  const isNewerAttempt = (candidate: TranslationRecord, target: TranslationRecord) => {
+    if (candidate.id === target.id) return false;
+    if (candidate.historyIndex !== undefined && target.historyIndex !== undefined &&
+        candidate.historyIndex !== target.historyIndex) {
+      return candidate.historyIndex > target.historyIndex;
+    }
+    if (candidate.timestamp !== target.timestamp) return candidate.timestamp > target.timestamp;
+    return Boolean(candidate.id && target.id);
+  };
+  const canReconcileWrongRecord = (record: WrongRecord) => {
+    if (record.id && previous.id) return record.id === previous.id;
+    if (!record.id && !previous.id) return previous.timestamp >= record.timestamp;
+    return !isNewerAttempt(record, previous);
+  };
+
+  if (result.score >= 70 && result.source !== 'local') {
+    state.wrongRecords = state.wrongRecords.filter((record) =>
+      record.sentenceId !== previous.sentenceId || !canReconcileWrongRecord(record)
+    );
+  } else if (result.score < 70) {
+    const existing = state.wrongRecords.find((record) => record.sentenceId === previous.sentenceId);
+    if (existing && canReconcileWrongRecord(existing)) {
+      if (previous.score >= 70) existing.practiceCount++;
+      existing.id = updatedRecord.id;
+      existing.historyIndex = updatedRecord.historyIndex;
+      existing.userTranslation = updatedRecord.userTranslation;
+      existing.referenceTranslation = updatedRecord.referenceTranslation;
+      existing.score = updatedRecord.score;
+      existing.accuracy = updatedRecord.accuracy;
+      existing.fluency = updatedRecord.fluency;
+      existing.feedback = updatedRecord.feedback;
+      existing.timestamp = updatedRecord.timestamp;
+      existing.isWrong = true;
+      existing.source = updatedRecord.source;
+      existing.aiPending = updatedRecord.aiPending;
+      existing.difficulty = updatedRecord.difficulty ?? existing.difficulty;
+      existing.vocab = updatedRecord.vocab ?? existing.vocab;
+      existing.hints = updatedRecord.hints ?? existing.hints;
+      existing.exam = updatedRecord.exam ?? existing.exam;
+      existing.paper = updatedRecord.paper ?? existing.paper;
+    } else if (!existing && !state.records.some((record) =>
+      record.sentenceId === previous.sentenceId && isNewerAttempt(record, previous)
+    )) {
+      state.wrongRecords.unshift({
+        ...updatedRecord,
+        practiceCount: 1,
+        lastReviewed: Date.now(),
+      });
+    }
+  }
+
+  const saved = saveState(state);
+  return { state, saved, updated: true };
+}
+
+export function removeWrongRecord(sentenceId: string): { state: AppState; saved: boolean } {
+  const state = cloneState(getState());
   state.wrongRecords = state.wrongRecords.filter(w => w.sentenceId !== sentenceId);
-  saveState(state);
-  return state;
+  const saved = saveState(state);
+  return { state, saved };
 }
 
-export function clearWrongRecords(): AppState {
-  const state = getState();
+export function clearWrongRecords(): { state: AppState; saved: boolean } {
+  const state = cloneState(getState());
   state.wrongRecords = [];
-  saveState(state);
-  return state;
+  const saved = saveState(state);
+  return { state, saved };
 }
 
-export function resetAllData(): AppState {
+export function resetAllData(): { state: AppState; saved: boolean } {
   const fresh = createDefaultState();
-  saveState(fresh);
-  return fresh;
+  const saved = saveState(fresh);
+  return { state: fresh, saved };
 }
 
 export function getScoreDistribution(records: TranslationRecord[]): Record<number, number> {
